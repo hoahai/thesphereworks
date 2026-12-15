@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from apps.spendsphere.api.main import app as spendsphere_app
@@ -132,6 +132,15 @@ def root():
 @app.get("/ping")
 def ping():
     return {"status": "ok"}
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    """Return an empty cached response for browsers that probe for a favicon."""
+    return Response(
+        status_code=204,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 if _TRADSPHERE_FE_DIST.exists():

@@ -339,6 +339,18 @@ export async function fetchShiftzyWeeks(
   return normalizeList(unwrapData(payload), normalizeWeek);
 }
 
+export async function fetchShiftzyWeek(
+  requestJson: ShiftzyRequestJson,
+  weekNo: number,
+): Promise<ShiftzyWeek | null> {
+  const params = new URLSearchParams({ week_no: String(Math.trunc(weekNo)) });
+  const payload = await requestJson(`/api/shiftzy/v1/weeks?${params.toString()}`, {
+    headers: buildShiftzyCompatHeaders(),
+    errorToast: { title: "Could not load Shiftzy week" },
+  });
+  return normalizeWeek(unwrapData(payload));
+}
+
 export async function fetchShiftzySchedules(
   requestJson: ShiftzyRequestJson,
   weekNo: number,

@@ -31,6 +31,7 @@ import {
   exportShiftzySchedulesPdf,
   fetchShiftzyBootstrap,
   fetchShiftzySchedules,
+  fetchShiftzyWeek,
   fetchShiftzyWeeks,
   updateShiftzySchedule,
   type ShiftzyBootstrapPayload,
@@ -113,6 +114,31 @@ function formatDateNumeric(value: string): string {
 
 function formatWeekLabel(week: ShiftzyWeek): string {
   return `Week ${week.weekNo} · ${formatDateLabel(week.startDate)} - ${formatDateLabel(week.endDate)}`;
+}
+
+function mergeWeeks(...weekLists: ShiftzyWeek[][]): ShiftzyWeek[] {
+  const byWeekNo = new Map<number, ShiftzyWeek>();
+  for (const weekList of weekLists) {
+    for (const week of weekList) {
+      byWeekNo.set(week.weekNo, week);
+    }
+  }
+  return Array.from(byWeekNo.values()).sort((left, right) => left.weekNo - right.weekNo);
+}
+
+function getReloadWeeks(weekList: ShiftzyWeek[], selectedWeekNo: number | null): ShiftzyWeek[] {
+  const todayWeek = weekList.find((item) => item.isTodayWeek);
+  if (!todayWeek) {
+    return selectedWeekNo === null
+      ? []
+      : weekList.filter((item) => item.weekNo === selectedWeekNo);
+  }
+
+  const nearbyWeeks = weekList.filter(
+    (item) => item.weekNo >= todayWeek.weekNo - 2 && item.weekNo <= todayWeek.weekNo + 2,
+  );
+  const selectedWeek = weekList.find((item) => item.weekNo === selectedWeekNo);
+  return mergeWeeks(nearbyWeeks, selectedWeek ? [selectedWeek] : []);
 }
 
 function buildWeekDays(week: ShiftzyWeek | null): WeekDay[] {
@@ -470,6 +496,7 @@ export default function ShiftzySchedulePage() {
   async function loadSchedulesForWeek(
     weekNo: number,
     options: { trigger?: CriteriaLoadTrigger } = {},
+    weekList: ShiftzyWeek[] = weeks,
   ): Promise<void> {
     const loadPlan = resolveCriteriaLoadPlan({
       trigger: options.trigger ?? "load-button",
@@ -508,6 +535,21 @@ export default function ShiftzySchedulePage() {
       }
     }
     if (!shouldFetchNetwork) {
+      if (cachedWeekRows) {
+        setCacheData(SHIFTZY_BOARD_CACHE_KEY, {
+          bootstrap,
+          weeks: weekList,
+          selectedWeekNo: weekNo,
+          schedules: cachedWeekRows,
+        }, {
+          namespace: SHIFTZY_CACHE_NAMESPACE,
+          scope: cacheScope,
+          storage: "persistent",
+          ttlMs: SHIFTZY_BOARD_CACHE_TTL_MS,
+          source: "cache",
+          fetchedAt: cachedWeekSnapshot?.fetchedAt ?? Date.now(),
+        });
+      }
       setRefreshing(false);
       setBackgroundRefreshing(false);
       setLoadingPage(false);
@@ -527,7 +569,7 @@ export default function ShiftzySchedulePage() {
       writeWeekScheduleCache(weekNo, rows);
       const nextCachePayload: ShiftzyBoardCachePayload = {
         bootstrap,
-        weeks,
+        weeks: weekList,
         selectedWeekNo: weekNo,
         schedules: rows,
       };
@@ -591,15 +633,23 @@ export default function ShiftzySchedulePage() {
       && Array.isArray(cachedData.bootstrap.positions)
       && Array.isArray(cachedData.bootstrap.shifts),
     );
+    const cachedWeekHasMetadata = Boolean(
+      cachedData
+      && (cachedData.selectedWeekNo === null
+        || cachedData.weeks.some((item) => item.weekNo === cachedData.selectedWeekNo)),
+    );
+    const cachedReloadWeeks = cachedData
+      ? getReloadWeeks(cachedData.weeks, cachedData.selectedWeekNo)
+      : [];
     const isCachedExpired = Boolean(cachedSnapshot?.isExpired);
-    const shouldFetchNetwork = showRefreshing || !canUseCached || isCachedExpired;
+    const shouldFetchNetwork = showRefreshing || !canUseCached || isCachedExpired || !cachedWeekHasMetadata;
 
     if (showRefreshing) {
       setRefreshing(true);
       setBackgroundRefreshing(false);
-      if (canUseCached && cachedData && schedules.length === 0) {
+      if (canUseCached && cachedData && cachedWeekHasMetadata && schedules.length === 0) {
         setBootstrap(cachedData.bootstrap);
-        setWeeks(cachedData.weeks);
+        setWeeks(cachedReloadWeeks);
         setSelectedWeekNo(cachedData.selectedWeekNo);
         applyServerSchedules(cachedData.schedules, { preservePending: true });
         setState(cachedData.schedules.length ? "ready" : "empty");
@@ -613,9 +663,9 @@ export default function ShiftzySchedulePage() {
     } else {
       setLoadingPage(true);
       setBackgroundRefreshing(false);
-      if (canUseCached && cachedData) {
+      if (canUseCached && cachedData && cachedWeekHasMetadata) {
         setBootstrap(cachedData.bootstrap);
-        setWeeks(cachedData.weeks);
+        setWeeks(cachedReloadWeeks);
         setSelectedWeekNo(cachedData.selectedWeekNo);
         applyServerSchedules(cachedData.schedules, { preservePending: true });
         setState(cachedData.schedules.length ? "ready" : "empty");
@@ -632,6 +682,19 @@ export default function ShiftzySchedulePage() {
     setError(null);
     setRefreshMessage(null);
     if (!shouldFetchNetwork) {
+      if (cachedData) {
+        setCacheData(SHIFTZY_BOARD_CACHE_KEY, {
+          ...cachedData,
+          weeks: cachedReloadWeeks,
+        }, {
+          namespace: SHIFTZY_CACHE_NAMESPACE,
+          scope: cacheScope,
+          storage: "persistent",
+          ttlMs: SHIFTZY_BOARD_CACHE_TTL_MS,
+          source: "cache",
+          fetchedAt: cachedSnapshot?.fetchedAt ?? Date.now(),
+        });
+      }
       setRefreshing(false);
       setBackgroundRefreshing(false);
       return;
@@ -646,9 +709,17 @@ export default function ShiftzySchedulePage() {
         return;
       }
       setBootstrap(bootstrapPayload);
-      const resolvedWeeks = weekRows.length ? weekRows : bootstrapPayload.weeks;
-      setWeeks(resolvedWeeks);
+      const nearbyWeeks = weekRows.length ? weekRows : bootstrapPayload.weeks;
       const cachedWeekNo = canUseCached && cachedData ? cachedData.selectedWeekNo : null;
+      let cachedCustomWeek: ShiftzyWeek | null = null;
+      if (
+        typeof cachedWeekNo === "number"
+        && !nearbyWeeks.some((item) => item.weekNo === cachedWeekNo)
+      ) {
+        cachedCustomWeek = await fetchShiftzyWeek(requestJson, cachedWeekNo);
+      }
+      const resolvedWeeks = mergeWeeks(nearbyWeeks, cachedCustomWeek ? [cachedCustomWeek] : []);
+      setWeeks(resolvedWeeks);
       const hasCachedWeek = typeof cachedWeekNo === "number" && resolvedWeeks.some((item) => item.weekNo === cachedWeekNo);
       const preferredWeekNo = hasCachedWeek
         ? cachedWeekNo
@@ -699,7 +770,7 @@ export default function ShiftzySchedulePage() {
       if (canUseCached) {
         if (cachedData) {
           setBootstrap(cachedData.bootstrap);
-          setWeeks(cachedData.weeks);
+          setWeeks(getReloadWeeks(cachedData.weeks, cachedData.selectedWeekNo));
           setSelectedWeekNo(cachedData.selectedWeekNo);
           applyServerSchedules(cachedData.schedules, { preservePending: true });
           setState(cachedData.schedules.length ? "ready" : "empty");
@@ -742,6 +813,34 @@ export default function ShiftzySchedulePage() {
     }
     setSelectedWeekNo(nextWeekNo);
     await loadSchedulesForWeek(nextWeekNo);
+  }
+
+  async function handleWeekDropdownChange(nextValue: string) {
+    const nextWeekNo = Number(nextValue);
+    if (!Number.isInteger(nextWeekNo) || nextWeekNo <= 0) {
+      return;
+    }
+
+    let nextWeeks = weeks;
+    if (!nextWeeks.some((item) => item.weekNo === nextWeekNo)) {
+      try {
+        const customWeek = await fetchShiftzyWeek(requestJson, nextWeekNo);
+        if (!customWeek) {
+          throw new Error(`Week ${nextWeekNo} could not be found.`);
+        }
+        nextWeeks = mergeWeeks(nextWeeks, [customWeek]);
+        setWeeks(nextWeeks);
+      } catch (loadError) {
+        setRefreshMessage(loadError instanceof Error ? loadError.message : "Could not load the selected week.");
+        return;
+      }
+    }
+
+    if (!Number.isFinite(nextWeekNo) || nextWeekNo === selectedWeekNo || hasPendingChanges) {
+      return;
+    }
+    setSelectedWeekNo(nextWeekNo);
+    await loadSchedulesForWeek(nextWeekNo, {}, nextWeeks);
   }
 
   function handleOpenEdit(schedule: ShiftzySchedule) {
@@ -1169,15 +1268,12 @@ export default function ShiftzySchedulePage() {
               <AppDropdown
                 value={selectedWeekNo ? String(selectedWeekNo) : ""}
                 options={weekOptions}
-                searchable={false}
+                searchable
+                allowCustomValue
                 onValueChange={(nextValue) => {
-                  const nextWeekNo = Number(nextValue);
-                  if (!Number.isFinite(nextWeekNo) || nextWeekNo <= 0) {
-                    return;
-                  }
-                  void handleSelectWeek(nextWeekNo);
+                  void handleWeekDropdownChange(nextValue);
                 }}
-                placeholder="Week"
+                placeholder="Search or enter week"
                 ariaLabel="Week"
                 disabled={!weeks.length || hasBusyAction || hasPendingChanges}
               />
@@ -1483,12 +1579,13 @@ export default function ShiftzySchedulePage() {
                 <AppDropdown
                   value={duplicateFromWeekNo ? String(duplicateFromWeekNo) : ""}
                   options={weekOptions}
-                  searchable={false}
-                  placeholder=""
+                  searchable
+                  allowCustomValue
+                  placeholder="Search or enter week"
                   ariaLabel="From week"
                   onValueChange={(nextValue) => {
                     const nextWeekNo = Number(nextValue);
-                    if (!Number.isFinite(nextWeekNo) || nextWeekNo <= 0) {
+                    if (!Number.isInteger(nextWeekNo) || nextWeekNo <= 0) {
                       return;
                     }
                     setDuplicateFromWeekNo(nextWeekNo);
@@ -1500,12 +1597,13 @@ export default function ShiftzySchedulePage() {
                 <AppDropdown
                   value={duplicateToWeekNo ? String(duplicateToWeekNo) : ""}
                   options={weekOptions}
-                  searchable={false}
-                  placeholder=""
+                  searchable
+                  allowCustomValue
+                  placeholder="Search or enter week"
                   ariaLabel="To week"
                   onValueChange={(nextValue) => {
                     const nextWeekNo = Number(nextValue);
-                    if (!Number.isFinite(nextWeekNo) || nextWeekNo <= 0) {
+                    if (!Number.isInteger(nextWeekNo) || nextWeekNo <= 0) {
                       return;
                     }
                     setDuplicateToWeekNo(nextWeekNo);
